@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ksfraser\FA_Image2Pdf\Service;
 
+use Ksfraser\FA_Image2Pdf\Repository\Image2PdfJobDao;
 use Ksfraser\Image2Pdf\FileSystemImageToPdfAdapter;
 use Ksfraser\Image2Pdf\ImageToPdfConverterInterface;
 use Ksfraser\Ocr\OcrEngineInterface;
@@ -19,6 +20,12 @@ use Ksfraser\Ocr\TesseractOcrAdapter;
  * AttachmentService::addAttachment() when its class is loadable.
  *
  * All major steps are logged via i2p_log() (ksf_FA_Logging).
+ *
+ * All database access goes through Image2PdfJobDao; the service issues no
+ * SQL directly.
+ *
+ * @since 1.0.0
+ * @BABOK Related: FR-I2P-001
  */
 class Image2PdfService
 {
@@ -36,8 +43,8 @@ class Image2PdfService
     private $ocrEnabled;
     /** @var string|null */
     private $ocrContainerUrl;
-    /** @var string */
-    private $tablePrefix;
+    /** @var Image2PdfJobDao */
+    private $jobDao;
 
     public function __construct(
         string $uploadDir,
@@ -46,7 +53,8 @@ class Image2PdfService
         ?OcrEngineInterface $ocrEngine = null,
         string $ocrLanguage = 'eng',
         bool $ocrEnabled = false,
-        ?string $ocrContainerUrl = null
+        ?string $ocrContainerUrl = null,
+        ?Image2PdfJobDao $jobDao = null
     ) {
         $this->uploadDir = rtrim($uploadDir, '/');
         $this->outputDir = rtrim($outputDir, '/');
@@ -55,7 +63,7 @@ class Image2PdfService
         $this->ocrLanguage = $ocrLanguage;
         $this->ocrEnabled = $ocrEnabled;
         $this->ocrContainerUrl = $ocrContainerUrl;
-        $this->tablePrefix = defined('TB_PREF') ? (string)TB_PREF : '0_';
+        $this->jobDao = $jobDao ?? new Image2PdfJobDao();
 
         @mkdir($this->uploadDir, 0775, true);
         @mkdir($this->outputDir, 0775, true);
@@ -135,7 +143,7 @@ class Image2PdfService
         ]);
 
         // Persist job row
-        $jobId = $this->createJobRow($jobRef, $sourcePath, $mime, $size);
+        $jobId = $this->jobDao->create($jobRef, $sourcePath, $mime, $size);
 
         // Optional OCR
         $ocrResult = null;
@@ -150,7 +158,7 @@ class Image2PdfService
             $ocrLang = $language ?? $this->ocrLanguage;
             if ($this->ocrEngine && $this->ocrEngine->isAvailable()) {
                 $ocrResult = $this->ocrEngine->ocr($sourcePath, $ocrLang);
-                $this->updateJobOcr($jobId, $ocrResult);
+                $this->jobDao->updateOcr($jobId, $ocrResult->text, $ocrResult->engine, $ocrResult->engine);
 
                 if ($ocrResult->success) {
                     i2p_log('info', 'OCR completed', [
@@ -182,7 +190,7 @@ class Image2PdfService
         $pdfResult = $this->converter->convert([$sourcePath], $pdfPath);
 
         if ($pdfResult->success) {
-            $this->markCompleted($jobId, $pdfResult);
+            $this->jobDao->markCompleted($jobId, $pdfResult->pdfPath, $pdfResult->fileSize);
             i2p_log('info', 'PDF conversion completed', [
                 'job_id' => $jobId,
                 'pdf_path' => $pdfResult->pdfPath,
@@ -192,7 +200,7 @@ class Image2PdfService
             $result['ocr'] = $ocrResult;
             $result['pdf'] = $pdfResult;
         } else {
-            $this->markFailed($jobId, $pdfResult->error);
+            $this->jobDao->markFailed($jobId, $pdfResult->error);
             i2p_log('error', 'PDF conversion failed', [
                 'job_id' => $jobId,
                 'error' => $pdfResult->error,
@@ -249,7 +257,7 @@ class Image2PdfService
             $hookData = $payload;
             $ok = hook_invoke('ksf_FA_Attachments', 'image2pdf_add_attachment', $hookData, null);
             if ($ok === true && isset($hookData['attachment_id'])) {
-                $this->markAttached((int)$job['id'], (int)$hookData['attachment_id'], $sourceType, $sourceId);
+                $this->jobDao->markAttached((int)$job['id'], (int)$hookData['attachment_id'], $sourceType, $sourceId);
                 i2p_log('info', 'PDF attached via hook', [
                     'job_id' => $job['id'],
                     'attachment_id' => $hookData['attachment_id'],
@@ -286,7 +294,7 @@ class Image2PdfService
                 $service = new \Ksfraser\Attachment\Service\AttachmentService();
                 $att = $service->addAttachment($sourceType, $sourceId, $payload);
                 $res = $att->toArray();
-                $this->markAttached((int)$job['id'], $att->getId(), $sourceType, $sourceId);
+                $this->jobDao->markAttached((int)$job['id'], $att->getId(), $sourceType, $sourceId);
                 i2p_log('info', 'PDF attached via service', [
                     'job_id' => $job['id'],
                     'attachment_id' => $att->getId(),
@@ -312,14 +320,13 @@ class Image2PdfService
     /** @return array|null */
     public function getJob(int $id): ?array
     {
-        $row = $this->dbFetchOne("SELECT * FROM {$this->tablePrefix}ksf_image2pdf_jobs WHERE id = :id", [':id' => $id]);
-        return $row;
+        return $this->jobDao->getById($id);
     }
 
     /** @return array */
     public function listJobs(int $limit = 50): array
     {
-        return $this->dbFetchAll("SELECT * FROM {$this->tablePrefix}ksf_image2pdf_jobs ORDER BY created_ts DESC LIMIT :limit", [':limit' => (int)$limit]);
+        return $this->jobDao->listJobs($limit);
     }
 
     /** @return string|null PDF path or null */
@@ -330,113 +337,5 @@ class Image2PdfService
             return null;
         }
         return $job['pdf_path'];
-    }
-
-    // ── private DB helpers ──
-    private function createJobRow(string $jobRef, string $sourcePath, string $mime, int $size): int
-    {
-        $sql = "INSERT INTO {$this->tablePrefix}ksf_image2pdf_jobs
-                (job_ref, source_image, source_mime, source_size, status, created_ts)
-                VALUES (:ref, :src, :mime, :size, 'uploaded', NOW())";
-        $this->dbExecute($sql, [
-            ':ref' => $jobRef, ':src' => $sourcePath, ':mime' => $mime, ':size' => $size,
-        ]);
-        return (int)db_insert_id();
-    }
-
-    private function updateJobOcr(int $jobId, \Ksfraser\Ocr\OcrResult $ocr): void
-    {
-        $sql = "UPDATE {$this->tablePrefix}ksf_image2pdf_jobs
-                SET ocr_text = :text, ocr_engine = :engine, ocr_language = :lang
-                WHERE id = :id";
-        $this->dbExecute($sql, [
-            ':text' => $ocr->text,
-            ':engine' => $ocr->engine,
-            ':lang' => $ocr->engine,
-            ':id' => $jobId,
-        ]);
-    }
-
-    private function markCompleted(int $jobId, \Ksfraser\Image2Pdf\PdfResult $pdf): void
-    {
-        $sql = "UPDATE {$this->tablePrefix}ksf_image2pdf_jobs
-                SET pdf_path = :path, pdf_size = :size, status = 'completed', completed_ts = NOW()
-                WHERE id = :id";
-        $this->dbExecute($sql, [
-            ':path' => $pdf->pdfPath,
-            ':size' => $pdf->fileSize,
-            ':id' => $jobId,
-        ]);
-    }
-
-    private function markFailed(int $jobId, string $error): void
-    {
-        $sql = "UPDATE {$this->tablePrefix}ksf_image2pdf_jobs
-                SET status = 'failed', error_message = :err WHERE id = :id";
-        $this->dbExecute($sql, [':err' => $error, ':id' => $jobId]);
-    }
-
-    private function markAttached(int $jobId, int $attachmentId, string $sourceType, int $sourceId): void
-    {
-        $sql = "UPDATE {$this->tablePrefix}ksf_image2pdf_jobs
-                SET status = 'attached', attachment_id = :aid, attached_to_type = :st, attached_to_id = :sid
-                WHERE id = :id";
-        $this->dbExecute($sql, [
-            ':aid' => $attachmentId, ':st' => $sourceType, ':sid' => $sourceId, ':id' => $jobId,
-        ]);
-    }
-
-    private function dbExecute(string $sql, array $params = []): void
-    {
-        $sql = $this->substituteParams($sql, $params);
-        db_query($sql, 'image2pdf DB error');
-    }
-
-    /** @return array|null */
-    private function dbFetchOne(string $sql, array $params = []): ?array
-    {
-        $sql = $this->substituteParams($sql, $params);
-        $result = db_query($sql, 'image2pdf DB error');
-        if ($result === false) {
-            return null;
-        }
-        $row = db_fetch_assoc($result);
-        return $row === false ? null : $row;
-    }
-
-    /** @return array */
-    private function dbFetchAll(string $sql, array $params = []): array
-    {
-        $sql = $this->substituteParams($sql, $params);
-        $result = db_query($sql, 'image2pdf DB error');
-        $rows = [];
-        if ($result === false) {
-            return $rows;
-        }
-        while ($row = db_fetch_assoc($result)) {
-            $rows[] = $row;
-        }
-        return $rows;
-    }
-
-    private function substituteParams(string $sql, array $params): string
-    {
-        return preg_replace_callback('/:([a-zA-Z_][a-zA-Z0-9_]*)/', function (array $m) use ($params) {
-            $key = $m[1];
-            if (!array_key_exists($key, $params)) {
-                return $m[0];
-            }
-            $v = $params[$key];
-            if ($v === null) {
-                return 'NULL';
-            }
-            if (is_bool($v)) {
-                return $v ? '1' : '0';
-            }
-            if (is_numeric($v)) {
-                return (string)$v;
-            }
-            return db_escape((string)$v);
-        }, $sql);
     }
 }
