@@ -38,9 +38,15 @@ if (!defined($ksfModuleComposerDepsSentinel) && !$ksfModuleComposerDepsWasDeclar
             chdir($moduleDir);
             $output = [];
             $returnCode = 0;
-            exec('composer install --no-interaction --prefer-dist 2>&1', $output, $returnCode);
+            exec('composer install --no-dev --no-interaction --prefer-dist 2>&1', $output, $returnCode);
             if ($returnCode !== 0) {
-                error_log('KSF Module ksf_FA_image2pdf: composer install failed: ' . implode("\n", $output));
+                if (function_exists('hook_invoke_all')) {
+                    hook_invoke_all('ksf_log', [
+                        'module' => 'ksf_FA_image2pdf',
+                        'level' => 'error',
+                        'message' => 'KSF Module ksf_FA_image2pdf: composer install failed: ' . implode("\n", $output),
+                    ]);
+                }
             }
 
             return file_exists($autoloadPath);
